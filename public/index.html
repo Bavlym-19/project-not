@@ -1,0 +1,146 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>لوحة مراقبة ESP32</title>
+<style>
+  :root {
+    --bg: #f4f6f8; --card: #ffffff; --text: #1c2630; --muted: #6b7885;
+    --ok: #1f9d55; --danger: #d92d20; --border: #e2e7ec;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #11161b; --card: #1a2128; --text: #e8edf2; --muted: #93a1ae; --border: #2a343d; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: system-ui, "Segoe UI", Tahoma, sans-serif; background: var(--bg); color: var(--text); }
+  main { max-width: 900px; margin: 0 auto; padding: 16px; }
+  h1 { font-size: 1.3rem; margin: 8px 0 16px; }
+  .status { display: flex; align-items: center; gap: 8px; color: var(--muted); font-size: .9rem; margin-bottom: 16px; }
+  .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--muted); }
+  .dot.on { background: var(--ok); } .dot.off { background: var(--danger); }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 12px; }
+  .card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 16px; }
+  .card.alarm { border-color: var(--danger); background: color-mix(in srgb, var(--danger) 12%, var(--card)); }
+  .label { color: var(--muted); font-size: .85rem; }
+  .value { font-size: 2.2rem; font-weight: 700; margin: 6px 0; }
+  .badge { display: inline-block; padding: 2px 10px; border-radius: 999px; font-size: .8rem; background: color-mix(in srgb, var(--ok) 18%, transparent); color: var(--ok); }
+  .alarm .badge { background: color-mix(in srgb, var(--danger) 18%, transparent); color: var(--danger); }
+  canvas { width: 100%; height: 90px; margin-top: 8px; }
+  h2 { font-size: 1.05rem; margin: 24px 0 8px; }
+  table { width: 100%; border-collapse: collapse; background: var(--card); border: 1px solid var(--border); border-radius: 12px; overflow: hidden; font-size: .9rem; }
+  th, td { padding: 10px 12px; text-align: right; border-bottom: 1px solid var(--border); }
+  th { color: var(--muted); font-weight: 600; }
+  tr:last-child td { border-bottom: 0; }
+  .empty { color: var(--muted); text-align: center; padding: 16px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>لوحة مراقبة الحساسات</h1>
+  <div class="status"><span class="dot" id="dot"></span><span id="status">جاري التحميل...</span></div>
+
+  <div class="grid">
+    <div class="card" id="distCard">
+      <div class="label">المسافة (ألتراسونيك)</div>
+      <div class="value" id="distVal">--</div>
+      <span class="badge" id="distBadge">--</span>
+      <canvas id="distChart" width="400" height="90"></canvas>
+    </div>
+    <div class="card" id="gasCard">
+      <div class="label">الغاز</div>
+      <div class="value" id="gasVal">--</div>
+      <span class="badge" id="gasBadge">--</span>
+      <canvas id="gasChart" width="400" height="90"></canvas>
+    </div>
+  </div>
+
+  <h2>آخر الأرمات</h2>
+  <table>
+    <thead><tr><th>الوقت</th><th>النوع</th><th>الرسالة</th></tr></thead>
+    <tbody id="alarmRows"><tr><td colspan="3" class="empty">لا توجد أرمات</td></tr></tbody>
+  </table>
+</main>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const fmt = (d) => new Date(d).toLocaleString('ar-EG', { timeZone: 'Africa/Cairo' });
+
+function drawChart(canvas, values, color) {
+  const ctx = canvas.getContext('2d');
+  const w = canvas.width, h = canvas.height;
+  ctx.clearRect(0, 0, w, h);
+  const valid = values.filter((v) => v !== null);
+  if (valid.length < 2) return;
+  const max = Math.max(...valid), min = Math.min(...valid);
+  const range = max - min || 1;
+  ctx.strokeStyle = color; ctx.lineWidth = 2; ctx.beginPath();
+  let started = false;
+  values.forEach((v, i) => {
+    if (v === null) { started = false; return; }
+    const x = (i / (values.length - 1)) * w;
+    const y = h - 6 - ((v - min) / range) * (h - 12);
+    if (!started) { ctx.moveTo(x, y); started = true; } else ctx.lineTo(x, y);
+  });
+  ctx.stroke();
+}
+
+function setCard(cardId, badgeId, isAlarm, okText, alarmText) {
+  $(cardId).classList.toggle('alarm', isAlarm);
+  $(badgeId).textContent = isAlarm ? alarmText : okText;
+}
+
+async function refresh() {
+  try {
+    const [latest, alarms, readings] = await Promise.all([
+      fetch('/api/latest').then((r) => r.json()),
+      fetch('/api/alarms?limit=15').then((r) => r.json()),
+      fetch('/api/readings?limit=60').then((r) => r.json()),
+    ]);
+
+    const r = latest.reading;
+    if (!r) {
+      $('status').textContent = 'لا توجد قراءات بعد';
+      $('dot').className = 'dot';
+    } else {
+      const age = Math.round(r.age_seconds);
+      const online = age <= 10;
+      $('dot').className = 'dot ' + (online ? 'on' : 'off');
+      $('status').textContent = online
+        ? 'الجهاز متصل — آخر تحديث منذ ' + age + ' ثانية'
+        : 'الجهاز غير متصل — آخر قراءة ' + fmt(r.created_at);
+
+      $('distVal').textContent = r.distance_cm >= 0 ? r.distance_cm.toFixed(1) + ' سم' : 'لا يوجد صدى';
+      $('gasVal').textContent = r.gas_value;
+      setCard('distCard', 'distBadge', latest.distance_alarm, 'آمن', 'تحذير: جسم قريب جداً');
+      setCard('gasCard', 'gasBadge', latest.gas_alarm, 'طبيعي', 'تحذير: غاز مرتفع');
+    }
+
+    const chrono = readings.slice().reverse();
+    drawChart($('distChart'), chrono.map((x) => (x.distance_cm >= 0 ? x.distance_cm : null)), '#2f80ed');
+    drawChart($('gasChart'), chrono.map((x) => x.gas_value), '#f2994a');
+
+    const tbody = $('alarmRows');
+    tbody.innerHTML = '';
+    if (!alarms.length) {
+      tbody.innerHTML = '<tr><td colspan="3" class="empty">لا توجد أرمات</td></tr>';
+    } else {
+      alarms.forEach((a) => {
+        const tr = document.createElement('tr');
+        [fmt(a.created_at), a.type === 'distance' ? 'مسافة' : 'غاز', a.message].forEach((t) => {
+          const td = document.createElement('td'); td.textContent = t; tr.appendChild(td);
+        });
+        tbody.appendChild(tr);
+      });
+    }
+  } catch (e) {
+    $('dot').className = 'dot off';
+    $('status').textContent = 'تعذّر الاتصال بالسيرفر';
+  }
+}
+
+refresh();
+setInterval(refresh, 2000);
+</script>
+</body>
+</html>
